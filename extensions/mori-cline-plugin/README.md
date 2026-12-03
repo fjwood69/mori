@@ -1,4 +1,4 @@
-# Mori Cline Plugin — v0.1.2
+# Mori Cline Plugin — v0.1.3
 
 Ships Cline session events (prompts, tool calls, session lifecycle) to Mori's
 dream pipeline for cross-session memory distillation. Works alongside the

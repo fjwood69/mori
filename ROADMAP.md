@@ -214,4 +214,4 @@ Decided on paper now. Open core stays thin.
 
 ---
 
-*Last updated: v2.3.18 — 2026-11-10*
+*Last updated: v2.3.19 — 2026-12-03*

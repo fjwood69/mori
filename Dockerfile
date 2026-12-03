@@ -1,6 +1,6 @@
 # syntax=docker/dockerfile:1
 
-ARG PYTHON_VERSION=3.13.4
+ARG PYTHON_VERSION=3.13.18
 
 # =============================================================================
 # Stage 1: Builder — Install dependencies into virtual env

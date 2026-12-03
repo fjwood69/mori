@@ -1,5 +1,40 @@
 # Changelog
 
+## v2.3.19 — Dependency and security update
+
+**Environment and threat model.** The server image (built from `requirements.txt` on the Python Alpine base) and the
+client extensions, which run on developers' machines. The threat: known-vulnerable third-party code shipped to users or
+run on the server.
+
+**What changes.**
+- **Cline plugin (0.1.3): no runtime dependency on Cline.** The plugin imports only *types* from `@cline/shared`,
+  which TypeScript erases, and its built file loads Node built-ins only. It still listed `@cline/sdk` as a runtime
+  dependency, which brought in 252 packages, including `simple-git`, `@simple-git/argv-parser`, `cross-spawn` and
+  `proxy-addr` with 9 critical advisories, for every scan and every `npm install --production`.
+  - `@cline/sdk` is dropped, and `@cline/shared` 0.0.41, the version the types were already compiled against, becomes
+    a devDependency.
+  - The built `dist/mori-plugin.js` is byte-identical.
+  - Snyk, before and after: 252 packages with 9 critical, 28 high, 44 medium and 2 low → **0 issues**, both by default
+    and with `--dev` (the 8 build-time packages).
+  - A test pins that the built file loads only Node built-ins, and fails on a `require` of anything else, a static
+    import or a dynamic `import()`.
+- **dnspython ≥ 2.9.2.** A floor on this transitive package (through `email-validator`) for GHSA-vvf4-9x63-8xvv
+  (excessive CPU and memory use), fixed in 2.9.2.
+- **Python base 3.13.4 → 3.13.18 (Alpine).** The published `python:3.13.4-alpine` tag carries an OpenSSL older than
+  3.5.6 (CVE-2026-31789, critical). The image already ran `apk upgrade`, so the OpenSSL it ships was patched. The tag
+  moves anyway, so a scan of the base matches what ships and the fix doesn't depend on when the upgrade ran.
+
+**What this does not fix.**
+- **fastmcp stays pinned at 3.2.0, with one moderate advisory, GHSA-7xgj-8392-5q4r** (post-transform component
+  authorisation skipped on direct calls; fixed in 3.4.10). mori registers no fastmcp component transform and no fastmcp
+  auth provider; it authenticates in its own `ApiKeyMiddleware`, so the skipped check guards nothing mori uses. That
+  rests on a code search, which can't see a transform fastmcp applies internally. The upgrade gets its own release,
+  after v2.3.20, and must land before mori uses component transforms or fastmcp authorisation.
+- **Two medium advisories with no published fix:** PyYAML 6.0.4 and Pillow 13.0.0.
+
+> **Before upgrading:** nothing to do. No migration and no new setting. The Cline plugin is installed by path as
+> before; reinstall to pick up 0.1.3.
+
 ## v2.3.18 — The global lane of `/brief` admits canonical rows only
 
 **Environment and threat model.** api mode with the canon lock; the mori boundary — an agent holding a `write` key,
