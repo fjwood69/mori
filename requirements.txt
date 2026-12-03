@@ -22,3 +22,5 @@ pillow>=10.0.0
 # ── Optional: PostgreSQL backend ───────────────────────────────────────
 # Required only when MORI_DATABASE_URL=postgresql://... is set.
 asyncpg>=0.29.0
+# transitive (email-validator); floor for GHSA-vvf4-9x63-8xvv (CPU/memory), fixed in 2.9.2 — v2.3.19
+dnspython>=2.9.2
