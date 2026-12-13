@@ -155,6 +155,33 @@ class IngestionJob:
     size_bytes: int  # Raw size
 
 
+# ── v2.3.20: the explicit-tier rule (Fred's rule, board 13 Dec 2026) ─────────────────────────────────────────
+# A tier the caller gives is honoured: the model is told to use it, and every memory takes it — working and ephemeral
+# are written at it; canonical is queued for review, never written directly. An omitted tier
+# (None, or "" — the /ingest skill always sends the field) lets the model propose, as before: canonical or standard
+# candidates go to the review queue, anything else is written as working. Canonical never skips review either way —
+# the curate branch queues it, and the v2.3.16 canon lock turns a canonical write without authority into a proposal.
+_MODEL_TIERS = ("ephemeral", "working", "canonical", "standard")  # what a model label may route to
+LOG_TIER_AUTO = (
+    "auto"  # the ingestion_log value for an omitted tier — a LOG value, never a memory tier
+)
+
+
+def requested_tier(tier: str | None) -> str | None:
+    """The caller's tier, or None when omitted (None, or an empty / blank string)."""
+    if tier is None or not str(tier).strip():
+        return None
+    return str(tier)
+
+
+def _effective_tier(requested: str | None, model_label: Any) -> str:
+    """The tier a memory is written (or queued) at: the caller's if given, else the model's valid label, else working."""
+    if requested is not None:
+        return requested
+    label = str(model_label or "").strip().lower()
+    return label if label in _MODEL_TIERS else "working"
+
+
 class IngestionPipeline:
     """Pipeline that feeds source material through the distillation model
     and writes the resulting structured memories.
@@ -189,7 +216,7 @@ class IngestionPipeline:
         sources: list[str],
         source_type: str = "auto",
         focus: str = "all",
-        tier: str = "working",
+        tier: str | None = None,
         tags: list[str] | None = None,
         since: str = "",
         dry_run: bool = False,
@@ -203,7 +230,9 @@ class IngestionPipeline:
             source_type: "auto" or explicit parser type.
             focus: What to extract — "all", "decisions", "architecture",
                    "conventions", "gotchas".
-            tier: Memory tier — "working", "canonical", "ephemeral".
+            tier: Memory tier — "working", "canonical", "ephemeral". Omitted (None / ""): the model proposes a
+                tier per memory; given: it is honoured — working and ephemeral are written at it, canonical is
+                queued for review (never written directly) (v2.3.20).
             tags: Extra tags to apply to produced memories.
             since: Time filter for transcripts/git (e.g. "30d").
             dry_run: If True, calls the LLM but does not write memories.
@@ -214,6 +243,7 @@ class IngestionPipeline:
             Summary dict with keys: sources, chunks, memories_written,
             skipped, errors, cost_estimate, dry_run, preview.
         """
+        tier = requested_tier(tier)  # v2.3.20: "" means omitted
         all_tags = tags or []
         focus_guidance = FOCUS_GUIDANCE.get(focus, "")
         total_chunks = 0
@@ -331,7 +361,7 @@ class IngestionPipeline:
         self,
         files: list[dict],
         focus: str = "all",
-        tier: str = "working",
+        tier: str | None = None,
         tags: list[str] | None = None,
         dry_run: bool = False,
         preview: bool = False,
@@ -347,7 +377,9 @@ class IngestionPipeline:
             files: List of dicts with keys: name, content_b64, mime_type.
             focus: What to extract — "all", "decisions", "architecture",
                    "conventions", "gotchas".
-            tier: Memory tier — "working", "canonical", "ephemeral".
+            tier: Memory tier — "working", "canonical", "ephemeral". Omitted (None / ""): the model proposes a
+                tier per memory; given: it is honoured — working and ephemeral are written at it, canonical is
+                queued for review (never written directly) (v2.3.20).
             tags: Extra tags to apply to produced memories.
             dry_run: If True, calls the LLM but does not write memories.
             preview: If True, parse-only — no LLM calls, no writes.
@@ -356,6 +388,7 @@ class IngestionPipeline:
         Returns:
             Summary dict matching ingest() output format.
         """
+        tier = requested_tier(tier)  # v2.3.20: "" means omitted
         all_tags = tags or []
 
         # Decode and validate files
@@ -449,7 +482,7 @@ class IngestionPipeline:
         self,
         jobs: list[IngestionJob],
         focus_guidance: str,
-        tier: str,
+        tier: str | None,
         tags: list[str],
         dry_run: bool,
         preview: bool,
@@ -719,14 +752,15 @@ class IngestionPipeline:
     # ── Distillation ───────────────────────────────────────────────────────
 
     def _distill_batch(
-        self, chunks: list[Chunk], focus_guidance: str, tier: str, tags: list[str]
+        self, chunks: list[Chunk], focus_guidance: str, tier: str | None, tags: list[str]
     ) -> list[dict]:
         """Send a batch of chunks to Kimi and parse the memory candidates."""
         system = INGESTION_SYSTEM_PROMPT
         if focus_guidance:
             system += "\n\n" + focus_guidance
 
-        if tier != "working":
+        # v2.3.20: an explicit tier is named — working too; omitted lets the model propose.
+        if tier is not None:
             system += f'\n\nSet tier to "{tier}" for all memories.'
         if tags:
             system += f"\n\nAdd these tags to every memory: {', '.join(tags)}"
@@ -806,7 +840,7 @@ class IngestionPipeline:
     async def _write_memories(
         self,
         memories: list[dict],
-        tier: str,
+        tier: str | None,
         tags: list[str],
         source_uri: str = "",
         focus_mode: str = "",
@@ -817,9 +851,10 @@ class IngestionPipeline:
         skip, a curated canonical candidate routed to TD review, or a downgraded write is NOT in
         canon and must not be able to supersede it.
 
-        Routing predicate (Deliverable 3 — #15):
-          - tier == "working"              → direct write (unchanged, low-stakes, high-volume)
-          - tier in ("canonical","standard") → queue_pending_write() for TD review
+        Routing predicate (Deliverable 3 — #15), on the EFFECTIVE tier (v2.3.20): the caller's tier when given,
+        else the model's valid label, else working:
+          - working / ephemeral              → direct write (unchanged, low-stakes, high-volume)
+          - canonical / standard             → queue_pending_write() for TD review
 
         Controlled by MORI_CURATE env var (default "true"):
           - "true" (default): canonical/standard candidates go to pending queue.
@@ -846,7 +881,7 @@ class IngestionPipeline:
             if mem.get("tags"):
                 mem_tags.extend(mem["tags"])
 
-            effective_tier = mem.get("tier", tier)
+            effective_tier = _effective_tier(tier, mem.get("tier"))
 
             if curate and effective_tier in ("canonical", "standard"):
                 # Route to TD review queue — do NOT write directly.
@@ -900,7 +935,8 @@ class IngestionPipeline:
                     )
                 )
                 if result.disposition is Disposition.ACCEPTED:
-                    written.append({**mem, "name": name})
+                    # The tier actually written, not the model's label (v2.3.20; consult b9da04f5).
+                    written.append({**mem, "name": name, "tier": effective_tier})
                 else:
                     logger.warning(
                         "ingestion: %s not written — %s: %s",
@@ -946,7 +982,7 @@ class IngestionPipeline:
         source_path: Path,
         memories_written: int,
         focus: str,
-        tier: str,
+        tier: str | None,
         tags: list[str],
         dry_run: bool,
         status: str = "committed",
@@ -972,13 +1008,17 @@ class IngestionPipeline:
         source_hash: str,
         memories_written: int,
         focus: str,
-        tier: str,
+        tier: str | None,
         tags: list[str],
         dry_run: bool,
         status: str = "committed",
         shape: dict | None = None,
     ) -> None:
-        """Record ingestion — shared by filesystem and content modes."""
+        """Record ingestion — shared by filesystem and content modes.
+
+        An omitted tier is logged as ``auto`` (v2.3.20): ``ingestion_log.tier`` is NOT NULL on both backends, and a
+        failed insert here is swallowed — the run would vanish from the status route and from the dedup check.
+        """
         shape = shape or {}
         try:
             await _a(
@@ -988,7 +1028,7 @@ class IngestionPipeline:
                     memories_written=memories_written,
                     model="kimi-k2.6",
                     focus=focus,
-                    tier=tier,
+                    tier=tier if tier is not None else LOG_TIER_AUTO,
                     tags=tags,
                     dry_run=dry_run,
                     status=status,

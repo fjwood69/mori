@@ -39,7 +39,7 @@ from mori_advisor.auth import configured_clients, init_auth
 from mori_advisor.bifrost_client import BifrostClient
 from mori_advisor.canon_authority import ReasonRequired
 from mori_advisor.dream import DreamPipeline
-from mori_advisor.ingestion import IngestionPipeline
+from mori_advisor.ingestion import IngestionPipeline, requested_tier
 from mori_advisor.metrics import (
     collect_metrics,
     events_counter,
@@ -2351,7 +2351,7 @@ async def mori_ingest(
     source: list[str],
     type: str = "auto",
     focus: str = "all",
-    tier: str = "working",
+    tier: str = "",
     tags: str = "",
     since: str = "",
     dry_run: bool = False,
@@ -2372,7 +2372,9 @@ async def mori_ingest(
         source: File or directory paths to ingest (repeatable).
         type: Source type — auto (default), transcripts, git, docs, image.
         focus: What to extract — all, decisions, architecture, conventions, gotchas.
-        tier: Memory tier — working (default), canonical, ephemeral.
+        tier: Memory tier — working, canonical or ephemeral. Omit (or "") to let the model propose a tier per
+              memory, with canonical candidates going to review; given, it is honoured — working and ephemeral are
+              written at it, canonical is queued for review, never written directly (v2.3.20).
         tags: Comma-separated tags to apply to produced memories.
         since: Time filter for transcripts/git (e.g. "30d", "90d").
         dry_run: If true, calls the LLM but does not write anything.
@@ -2386,15 +2388,16 @@ async def mori_ingest(
         return str(exc)
     parsed_tags = [t.strip() for t in tags.split(",") if t.strip()] if tags else []
 
-    if tier not in ("working", "canonical", "ephemeral"):
-        return f"Invalid tier '{tier}'. Must be working, canonical, or ephemeral."
+    tier_arg = requested_tier(tier)  # v2.3.20: "" means omitted — the model proposes
+    if tier_arg is not None and tier_arg not in ("working", "canonical", "ephemeral"):
+        return f"Invalid tier '{tier}'. Must be working, canonical, or ephemeral (or omitted)."
 
     try:
         result = await ingestion_pipeline.ingest(
             sources=source,
             source_type=type,
             focus=focus,
-            tier=tier,
+            tier=tier_arg,
             tags=parsed_tags,
             since=since,
             dry_run=dry_run,

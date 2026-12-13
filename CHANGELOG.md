@@ -1,5 +1,50 @@
 # Changelog
 
+## v2.3.20 — The ingestion upload API works, and writes where mori reads
+
+**Environment and threat model.** The ingestion server (`python -m mori_advisor.ingestion_server`) runs beside
+mori-advisor on the same data directory. This is a correctness fix; there's no threat model.
+
+**What was wrong.**
+- **`POST /api/ingest/upload` failed every job from v2.1.8 (2 Jun 2026) until this release.** `ingest_content`
+  became `async` in v2.1.8, and the server's worker kept running it through `asyncio.to_thread`. That returned the
+  un-awaited coroutine, so each job ended `failed` with `'coroutine' object has no attribute 'get'`. The server's
+  `/health` stayed green throughout.
+- **Under Postgres, the server was wired to a SQLite file instead of the database.** Its pipeline was built with a
+  SQLite `MemoryStore` and no `store=`. So even once the `await` was fixed, every write, dedup check and ingestion-log
+  row would have gone to `memories.db`, which mori-advisor doesn't read on Postgres, while the job reported memories
+  written.
+- **`GET /api/ingest/status` read that SQLite file under any backend.**
+- **`/ready` didn't check the database on Postgres.** `PostgresStore.ping` is async and was never awaited, so `/ready`
+  answered `ok` even with the database down.
+
+**What changes.**
+- The worker awaits `ingest_content`.
+- The pipeline is built with the server's own bootstrapped store, wired the way mori-advisor wires its own. Uploads
+  write through the configured backend, and on Postgres no `memories.db` is created.
+- `/api/ingest/status` reads the configured backend's ingestion log.
+- `/ready` awaits `ping()` and returns 503 when the database is unreachable.
+- At start-up the ping is awaited after bootstrap. A database that is down at start-up stops the ingestion server,
+  as bootstrap already did, and as mori-advisor's start-up does.
+
+- **An explicit tier on upload is now honoured. Without one, the model proposes a tier and canonical candidates go to
+  review, as before.**
+  - Until now the model's own label won, so `tier=working` could still queue a memory for review.
+  - The prompt named the requested tier only when it wasn't `working`.
+  - An explicit `canonical` still goes to the review queue, as the canon lock requires.
+  - The same rule applies to the `mori_ingest` tool, whose `tier` default is now "omitted" instead of `working`.
+  - In `ingestion_log`, an omitted tier is recorded as **`auto`**. That's a log value, not a memory tier: the column
+    can't be empty, and a run that failed to log would also have escaped the dedup check.
+- **The `/ingest --content` skill works without `--tier` again.** It always sends the `tier` field, empty when no
+  `--tier` is given, and the server answered that with 422. An empty tier now means omitted.
+
+**What this does not claim.**
+- `memories_written` counts the memories the model proposed, before low-confidence skips and refused writes, and it
+  includes canonical-tier proposals routed to review. Read the memory back to confirm a write.
+- A job whose files all fail still reports `complete`, with the failures in `errors`.
+
+> **Before upgrading:** nothing to do. No migration, no new setting.
+
 ## v2.3.19 — Dependency and security update
 
 **Environment and threat model.** The server image (built from `requirements.txt` on the Python Alpine base) and the
