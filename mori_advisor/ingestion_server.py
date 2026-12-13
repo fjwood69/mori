@@ -4,13 +4,17 @@ Runs on port 8969 (MORI_INGESTION_PORT). Same image as mori-advisor, different
 entrypoint: python -m mori_advisor.ingestion_server
 
 Accepts multipart file uploads, queues them as async jobs, and processes them
-through the shared IngestionPipeline. Both pods share memories.db via SQLite WAL.
+through the shared IngestionPipeline, which reads and writes through the configured
+store backend (``get_store``: Postgres when MORI_DATABASE_URL is set, else the SQLite
+``memories.db``) — the same backend mori-advisor reads. Until v2.3.20 the pipeline here
+was wired to SQLite whatever the backend.
 """
 
 from __future__ import annotations
 
 import asyncio
 import base64
+import inspect
 import logging
 import os
 import uuid
@@ -24,8 +28,7 @@ from fastapi.responses import JSONResponse
 from starlette.requests import Request
 
 from mori_advisor.bifrost_client import BifrostClient
-from mori_advisor.ingestion import IngestionPipeline
-from mori_advisor.memory_store import MemoryStore
+from mori_advisor.ingestion import IngestionPipeline, requested_tier
 from mori_advisor.store import get_store
 
 logger = logging.getLogger(__name__)
@@ -67,11 +70,14 @@ store = get_store(DATA_DIR / "memories.db")
 # NOTE: bootstrap() is invoked from the async lifespan below, not at import time —
 # the Postgres backend's bootstrap is a coroutine and must run inside a loop.
 bifrost = BifrostClient(base_url=BIFROST_BASE_URL, timeout=BIFROST_TIMEOUT)
-memory_store = MemoryStore(db_path=DATA_DIR / "memories.db")
+# v2.3.20: the pipeline writes through THE store the lifespan bootstraps — the configured backend — wired as
+# main.py wires its own pipeline. Before, it built a SQLite MemoryStore and (no store=) a SQLiteStore on
+# memories.db, so under Postgres every write, dedup check and ingestion-log row went to a file nothing reads.
 pipeline = IngestionPipeline(
     db_path=DATA_DIR / "memories.db",
     bifrost_client=bifrost,
-    memory_store=memory_store,
+    memory_store=store._mem if hasattr(store, "_mem") else store,
+    store=store,
 )
 jobs: dict[str, JobStatus] = {}
 job_queue: asyncio.Queue  # initialised in lifespan
@@ -126,8 +132,9 @@ async def _worker() -> None:
         job.started_at = datetime.now(timezone.utc).isoformat()
         try:
             parsed_tags = [t.strip() for t in job.params["tags"].split(",") if t.strip()]
-            result = await asyncio.to_thread(
-                pipeline.ingest_content,
+            # v2.3.20: ingest_content is async (since v2.1.8) — awaited here. It was run through
+            # asyncio.to_thread, which returned the un-awaited coroutine, so every upload failed.
+            result = await pipeline.ingest_content(
                 files=[
                     {"name": u.name, "content_b64": u.content_b64, "mime_type": u.mime_type}
                     for u in uploaded
@@ -158,12 +165,14 @@ async def _worker() -> None:
 async def lifespan(app: FastAPI):
     global job_queue
     # Run schema migrations before serving (async-safe for SQLite + Postgres).
-    import inspect
-
     result = store.bootstrap()
     if inspect.isawaitable(result):
         await result
-    store.ping()
+    # v2.3.20: awaited — PostgresStore.ping is async, and the dropped coroutine never checked anything. A database
+    # that is down at start-up stops the server, as bootstrap already did (Fred's ruling, 13 Dec 2026).
+    ping = store.ping()
+    if inspect.isawaitable(ping):
+        await ping
     job_queue = asyncio.Queue()
     asyncio.create_task(_worker())
     yield
@@ -180,7 +189,9 @@ async def health():
 @app.get("/ready")
 async def ready():
     try:
-        store.ping()
+        ping = store.ping()
+        if inspect.isawaitable(ping):  # v2.3.20: PostgresStore.ping is async; it was never awaited
+            await ping
         return {"status": "ok"}
     except Exception as e:
         return JSONResponse(status_code=503, content={"status": "error", "detail": str(e)})
@@ -190,12 +201,16 @@ async def ready():
 async def upload(
     files: list[UploadFile] = File(...),
     focus: str = Form("all"),
-    tier: str = Form("working"),
+    tier: str | None = Form(None),
     tags: str = Form(""),
     dry_run: bool = Form(False),
     force: bool = Form(False),
 ):
-    if tier not in ("working", "canonical", "ephemeral"):
+    # v2.3.20: omitted (no field, or "" — the /ingest skill always sends it) lets the model propose a tier per
+    # memory; a given tier is honoured. Before, the field defaulted to "working", so the two were indistinguishable,
+    # and "" was refused here with 422.
+    tier = requested_tier(tier)
+    if tier is not None and tier not in ("working", "canonical", "ephemeral"):
         raise HTTPException(status_code=422, detail=f"Invalid tier '{tier}'")
 
     max_file_bytes = MAX_FILE_MB * 1024 * 1024
@@ -257,7 +272,11 @@ async def get_job(job_id: str):
 
 @app.get("/api/ingest/status", dependencies=[Depends(require_api_key)])
 async def ingest_status():
-    return IngestionPipeline.get_status(DATA_DIR / "memories.db", limit=20)
+    # v2.3.20: the configured backend's ingestion log — this read the SQLite file under any backend.
+    result = store.get_ingestion_status(limit=20)
+    if inspect.isawaitable(result):
+        result = await result
+    return result
 
 
 # ── Entry point ───────────────────────────────────────────────────────────
