@@ -19,9 +19,12 @@ MORI_INTAKE_RATE_LIMIT_PER_MIN
     are never rate-limited.
 
 MORI_INTAKE_HOST
-    Bind address for the uvicorn server (default 0.0.0.0).  On the GCE VM (no
-    public IP, Tailscale-only ingress) 0.0.0.0 is reachable only over Tailscale
-    + localhost; set to a specific interface IP to bind tighter.
+    Bind address for the uvicorn server.  With API keys: this value, or 0.0.0.0
+    (on the GCE VM, Tailscale-only ingress, that's Tailscale + localhost).  With
+    no keys (open mode, v2.3.22): 127.0.0.1 by default, and only a loopback
+    address is accepted unless MORI_OPEN_MODE_BIND_ANY=1 (see
+    docs/reference/configuration.md, Open mode).  The bind is chosen by
+    mori_advisor.exposure.bind_host in __main__, after init_auth().
 
 MORI_INTAKE_PENDING_TTL_HOURS
     Pending-candidate time-to-live in hours (default 168 = 7 days).  Pending

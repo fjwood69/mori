@@ -24,7 +24,9 @@ from pydantic import BaseModel
 
 import mori_intake.db as db
 import mori_intake.worker as worker
+from mori_advisor import policy
 from mori_advisor.auth import check_key, init_auth
+from mori_advisor.exposure import OpenModeGuard
 from mori_advisor.policy import ROLE_LEVELS, role_for
 from mori_intake import migrations
 from mori_intake.config import (
@@ -51,6 +53,11 @@ def _require_write(x_api_key: str | None) -> str:
     client_name = check_key(x_api_key)
     if client_name is None:
         raise HTTPException(status_code=401, detail="Invalid or missing API key")
+    if client_name == "anonymous" and policy._mode() == "api":
+        # v2.3.22: api mode with no keys makes every caller read-only in the advisor; intake now agrees.
+        raise HTTPException(
+            status_code=403, detail="Anonymous writes are refused in api mode: configure API keys"
+        )
     if client_name != "anonymous":
         role = role_for(client_name)
         if ROLE_LEVELS.get(role, 0) < ROLE_LEVELS["write"]:
@@ -131,6 +138,9 @@ async def lifespan(app: FastAPI):
 # ── App ───────────────────────────────────────────────────────────────────────
 
 app = FastAPI(title="mori-intake", lifespan=lifespan, docs_url=None, redoc_url=None)
+# v2.3.22: in open mode (no keys), the Host allowlist and the Origin / Sec-Fetch-Site rules, checked per request, so
+# the order of the app's construction vs init_auth() doesn't matter. With keys, it passes straight through.
+app.add_middleware(OpenModeGuard, service="intake")
 
 
 # ── Open endpoints ────────────────────────────────────────────────────────────

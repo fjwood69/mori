@@ -80,9 +80,9 @@ def init_auth() -> None:
             "is" if len(lookalike) == 1 else "are",
         )
     if not _KEYS:
-        logger.warning(
-            "MORI_API_KEYS not set — server is open to anyone on the network. "
-            "Set MORI_API_KEYS=name:secret to enable authentication."
+        # v2.3.22: the one open-mode warning comes from exposure.bind_host, which knows the bind address.
+        logger.info(
+            "No API keys configured: open mode (set MORI_API_KEYS=name:secret to enable authentication)"
         )
     else:
         logger.info("Auth enabled: %d client key(s) configured (%s)", len(_KEYS), ", ".join(_KEYS))

@@ -31,6 +31,7 @@ from fastmcp.server.dependencies import get_http_request
 from fastmcp.server.middleware import CallNext, MiddlewareContext
 from fastmcp.server.middleware import Middleware as FastMCPMiddleware
 from pydantic import BaseModel
+from starlette.applications import Starlette
 from starlette.requests import Request
 from starlette.responses import HTMLResponse, JSONResponse, PlainTextResponse, Response
 
@@ -340,7 +341,14 @@ def _is_within_standards_roots(resolved: Path) -> bool:
     return False
 
 
-# The sensitive-path denylist lives in mori_advisor/sensitive_paths.py (v2.3.21: shared with ingestion).
+# Open-mode exposure rules (v2.3.22) and the shared sensitive-path denylist (v2.3.21).
+from mori_advisor.exposure import (  # noqa: E402
+    BindRefused,
+    OpenModeGuard,
+    bind_host,
+    cors_origins,
+    listen_port,
+)
 from mori_advisor.sensitive_paths import is_sensitive_path as _is_sensitive_path  # noqa: E402
 
 
@@ -5010,6 +5018,62 @@ async def metrics(request: Request) -> Response:
 
 # ── Entry point ──────────────────────────────────────────────────────────
 
+
+def build_http_app() -> Starlette:
+    """The advisor's ASGI app and middleware stack, for the entry point and the tests alike (v2.3.22).
+
+    Outermost first: ``OpenModeGuard`` (open mode only: the Host allowlist, then the Origin and Sec-Fetch-Site rules;
+    it passes straight through when keys are configured), then CORS (outside auth, so a browser's preflight for a
+    configured origin is answered before ``ApiKeyMiddleware`` would 401 it), then auth. Origins come from
+    ``MORI_CORS_ORIGINS``: empty by default; ``*`` is honoured only with keys (``exposure.cors_origins``).
+    """
+    from starlette.middleware import Middleware
+    from starlette.middleware.cors import CORSMiddleware
+
+    from mori_advisor.middleware import ApiKeyMiddleware
+
+    return mcp.http_app(
+        transport="streamable-http",
+        middleware=[
+            Middleware(OpenModeGuard, service="advisor"),
+            Middleware(
+                CORSMiddleware,
+                allow_origins=cors_origins(),
+                allow_methods=["GET", "OPTIONS"],
+                allow_headers=["x-api-key", "content-type"],
+            ),
+            Middleware(ApiKeyMiddleware),
+        ],
+    )
+
+
+def _serve() -> None:
+    """Bind by mode and run the server (v2.3.22). The entry point calls it after ``init_auth()``, so the mode is
+    known and a legacy key counts as keyed."""
+    import uvicorn
+
+    from mori_advisor.middleware import install_access_log_redaction
+
+    install_access_log_redaction()  # v2.3.12 (D2): a key in a URL never reaches the access log
+    host = _bind_or_exit()
+    uvicorn.run(
+        build_http_app(),
+        host=host,
+        port=listen_port("advisor"),
+        log_level="info",
+        lifespan="on",
+    )
+
+
+def _bind_or_exit() -> str:
+    """The bind address for this mode, or a critical log line and exit 1 (v2.3.22). Call after ``init_auth()``."""
+    try:
+        return bind_host("MORI_HOST")
+    except BindRefused as exc:
+        logger.critical("%s", exc)
+        raise SystemExit(1) from exc
+
+
 if __name__ == "__main__":
     # Structured JSON logging for GCP Cloud Logging
     if os.environ.get("GCE_METADATA_HOST"):
@@ -5041,40 +5105,4 @@ if __name__ == "__main__":
     from mori_advisor.policy import assert_mode_fail_closed
 
     assert_mode_fail_closed(bool(_auth._KEYS))
-    import uvicorn
-    from starlette.middleware import Middleware
-    from starlette.middleware.cors import CORSMiddleware
-
-    from mori_advisor.middleware import ApiKeyMiddleware, install_access_log_redaction
-
-    install_access_log_redaction()  # v2.3.12 (D2): a key in a URL never reaches the access log
-
-    # CORS must sit OUTSIDE the auth middleware: a browser dashboard sends an OPTIONS
-    # preflight with the custom X-Api-Key header, which ApiKeyMiddleware would 401.
-    # CORSMiddleware answers preflight before auth runs. Origins via MORI_CORS_ORIGINS
-    # (comma-separated; default "*" — the routes are still API-key gated; no cookies).
-    _cors = os.environ.get("MORI_CORS_ORIGINS", "*").strip()
-    _cors_origins = ["*"] if _cors == "*" else [o.strip() for o in _cors.split(",") if o.strip()]
-
-    # Build the ASGI app explicitly so custom_route registrations are always
-    # included regardless of FastMCP version or Python version.
-    app = mcp.http_app(
-        transport="streamable-http",
-        middleware=[
-            Middleware(
-                CORSMiddleware,
-                allow_origins=_cors_origins,
-                allow_methods=["GET", "OPTIONS"],
-                allow_headers=["x-api-key", "content-type"],
-            ),
-            Middleware(ApiKeyMiddleware),
-        ],
-    )
-
-    uvicorn.run(
-        app,
-        host="0.0.0.0",
-        port=int(os.environ.get("APP_PORT") or os.environ.get("PORT", "8968")),
-        log_level="info",
-        lifespan="on",
-    )
+    _serve()

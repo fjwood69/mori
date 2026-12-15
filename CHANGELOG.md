@@ -1,11 +1,62 @@
 # Changelog
 
+## v2.3.22 — Safe defaults without API keys (open mode)
+
+**Environment and threat model.** The advisor and intake when no API keys are configured ("open mode"), where every
+request is accepted as "anonymous". The threat: a web page the user opens, a DNS-rebinding page, or another device on
+the network reading or changing the memory store. Deployments with API keys see one change: the CORS default.
+
+**Advisories.** [GHSA-v9gf-vwr9-5jwm](https://github.com/fjwood69/mori/security/advisories/GHSA-v9gf-vwr9-5jwm) (open
+mode) and [GHSA-fp3h-rvc2-48r6](https://github.com/fjwood69/mori/security/advisories/GHSA-fp3h-rvc2-48r6) (path
+ingestion, fixed in v2.3.21). Reported by Dmitry Sergeev (https://github.com/SergeevDmitry), found with mcp-scanner
+(https://github.com/devlab-group/mcp-scanner).
+
+**What changes.**
+- **Open mode is for one user on one machine.**
+  - **The advisor and intake bind loopback** (`127.0.0.1`) in open mode, and refuse to start on a non-loopback
+    `MORI_HOST` / `MORI_INTAKE_HOST`.
+  - A container published only to the host's loopback can acknowledge it with `MORI_OPEN_MODE_BIND_ANY=1`, which
+    logs a critical line and keeps the checks below on.
+  - With keys, the bind is unchanged: `0.0.0.0`, or the new `MORI_HOST` for the advisor.
+- **Open mode checks every request** (`mori_advisor/exposure.py`, `OpenModeGuard`):
+  - the `Host` header must be `localhost`, `127.0.0.1`, `[::1]` or in `MORI_ALLOWED_HOSTS` (400 otherwise), against
+    DNS rebinding;
+  - on every method except `OPTIONS`, a cross-site request is refused (403). That covers a `Sec-Fetch-Site` other than
+    `same-origin` or `none`, an `Origin` other than the server's own or one in `MORI_CORS_ORIGINS`, `Origin: null`,
+    and conflicting duplicate headers.
+  - A request with neither header (curl, MCP clients, cron) is unaffected. With keys, the guard passes everything
+    through.
+- **CORS is empty by default** in the advisor (it was `*`). Intake and the ingestion server never sent CORS headers.
+  `MORI_CORS_ORIGINS` lists the origins allowed. `*` is honoured with keys, and dropped in open mode wherever it
+  appears in the list.
+- **Intake loads its keys before choosing its bind,** so a legacy `MORI_ADVISOR_API_KEY` counts as keyed. **In api
+  mode with no keys, intake refuses anonymous writes**, as the advisor already treats that caller as read-only.
+- **Docs:** the README no longer calls open mode fine for private Tailscale networks. The configuration reference no
+  longer says routes stay key-gated whatever CORS allows: that holds only with keys.
+- The advisor's middleware stack is built by `main.build_http_app()`, which the tests use too.
+
+**What this does not claim.**
+- **A browser too old to send `Sec-Fetch-Site`** also sends no `Origin` on an `<img>` request. So the two GET routes
+  that change state (`/api/dream/run` and `/api/smoke`) stay reachable from such a browser in open mode, limited by
+  the loopback bind and the Host check. Turning those routes into POST is on the backlog.
+
+> **Before upgrading:**
+> - If you run without API keys and reach mori from another machine, Tailscale included, **configure API keys**
+>   (`MORI_API_KEYS`): open mode now listens on loopback only.
+> - If a browser page on **another origin** reads mori's REST API, list that origin in `MORI_CORS_ORIGINS`. The
+>   default is now empty.
+> - In a container without keys, see "Containers" under Open mode in the configuration reference.
+
 ## v2.3.21 — Path ingestion is confined to a dedicated folder, and off without one
 
 **Environment and threat model.** The `mori_ingest` and `mori_ingest_preview` tools, which read files on the
 server's own filesystem. The threat: a caller with a `write` key, which every agent has, naming server paths. It must
 not be able to make the server read, preview or send to the extraction model any file the operator hasn't put in an
 ingestion folder. Upload ingestion (`POST /api/ingest/upload`) takes file bytes, not paths, and is unchanged.
+
+**Advisory.** [GHSA-fp3h-rvc2-48r6](https://github.com/fjwood69/mori/security/advisories/GHSA-fp3h-rvc2-48r6),
+published with v2.3.22. Reported by Dmitry Sergeev (https://github.com/SergeevDmitry), found with mcp-scanner
+(https://github.com/devlab-group/mcp-scanner).
 
 **What changes.**
 - **Path ingestion is off unless `MORI_INGEST_ROOT` names a dedicated folder.** Every local file the two tools read

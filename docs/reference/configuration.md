@@ -43,7 +43,10 @@
 | `MORI_SESSION_MAX_AGE_S` | `604800` (7 d) | Absolute lifetime of an MCP session, however active. |
 | `MORI_SESSION_CAP` | `10000` | Live sessions held per process; the least recently used is evicted beyond it. |
 | `MORI_ADVISOR_MAX_RETRIES` | `0` | OpenAI-SDK retries for **advisor (consult)** calls only. `0`: a consult call is never re-sent by the SDK (the gateway owns failover). Fast/dream calls keep the SDK default. |
-| `MORI_CORS_ORIGINS` | `*` | Comma-separated allowed origins for the read REST API (`GET /api/memories`, `GET /api/memories/{name}`, `GET /api/events`) — set to your dashboard origin(s) in production. Routes remain API-key gated regardless. |
+| `MORI_CORS_ORIGINS` | — (none) | Comma-separated origins allowed to read the REST API from a browser on another origin (`GET /api/memories`, `GET /api/memories/{name}`, `GET /api/events`). The bundled pages are same-origin and need nothing. With API keys, `*` is honoured and the routes stay key-gated; in open mode `*` is dropped (v2.3.22). |
+| `MORI_HOST` | `0.0.0.0` with keys; `127.0.0.1` in open mode | The address the advisor binds (new in v2.3.22). In open mode only a loopback address is accepted; see [Open mode](#open-mode). |
+| `MORI_ALLOWED_HOSTS` | — | Open mode only: extra `Host` names accepted besides `localhost`, `127.0.0.1` and `[::1]`. Entries with `*`, a port or a path are dropped. |
+| `MORI_OPEN_MODE_BIND_ANY` | — | Open mode only: `1` lets an explicit non-loopback `MORI_HOST`/`MORI_INTAKE_HOST` start (for a container published only to the host's loopback). It logs a critical line; the Host and Origin checks stay on. |
 
 ## Authentication
 
@@ -132,14 +135,30 @@ request, exactly like an MCP client. The dashboard is read-only, so any key with
 access works — no special role required. Because it's served same-origin, no base URL or
 CORS config is needed. (The page is also available standalone at `dashboard/index.html`
 for hosting elsewhere — that cross-origin case needs `MORI_CORS_ORIGINS` to permit the
-dashboard's origin; default `*`.)
+dashboard's origin; default none.)
 
 ### Open mode
 
-If neither `MORI_API_KEYS` nor `MORI_ADVISOR_API_KEY` is set, the server starts
-in **open mode** — any client on the network can connect. A warning is logged at
-startup. Open mode is acceptable on a private Tailscale-only network; always set
-keys for team or internet-accessible deployments.
+If neither `MORI_API_KEYS` nor `MORI_ADVISOR_API_KEY` is set, the server starts in **open mode**: every
+request is accepted as "anonymous". Open mode is for **one user on one machine** (v2.3.22):
+
+- **Loopback only.** The advisor and intake bind `127.0.0.1` (or another loopback address in `MORI_HOST` /
+  `MORI_INTAKE_HOST`). A non-loopback address refuses to start. To reach mori from another device, Tailscale
+  included, **configure API keys**.
+- **Host check.** Only `localhost`, `127.0.0.1`, `[::1]` and `MORI_ALLOWED_HOSTS` are accepted (400 otherwise), which
+  stops DNS rebinding.
+- **Cross-site requests are refused (403)** on every method except `OPTIONS`:
+  - a `Sec-Fetch-Site` other than `same-origin` or `none` (so a page on another site, or on another localhost port,
+    can't trigger anything);
+  - an `Origin` other than this server's own or one in `MORI_CORS_ORIGINS`; and `Origin: null`.
+  - A request with neither header (curl, MCP clients, cron) is unaffected.
+- **No CORS `*`.** It's dropped from `MORI_CORS_ORIGINS`.
+- **Containers:** a server inside a container must bind a non-loopback address for port publishing. Set
+  `MORI_HOST=0.0.0.0` **and** `MORI_OPEN_MODE_BIND_ANY=1`, and publish to the host's loopback only
+  (`-p 127.0.0.1:8968:8968`). The flag alone doesn't widen the bind. If the host port differs from the container's,
+  list the host-side origin (`http://localhost:<host port>`) in `MORI_CORS_ORIGINS`.
+- `localhost` may resolve to `::1` first: if a client gets "connection refused", use `127.0.0.1` or set
+  `MORI_HOST=::1`.
 
 ### Open paths
 

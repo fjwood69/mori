@@ -458,7 +458,7 @@ Key environment variables:
 | `MORI_MSG_HEADLESS_ENABLED` | `false` | Spawn headless Claude for incoming tasks |
 | `MORI_MSG_HEADLESS_TRUSTED` | — | Comma-separated hostnames allowed to trigger headless CC |
 
-**Authentication:** Set `MORI_API_KEYS` to give each client a named key. Without it the server starts in open mode (fine for private Tailscale networks; always set keys for shared or internet-accessible deployments). Generate a secret with `python3 -c "import secrets; print(secrets.token_hex(32))"`, or add a key with `scripts/mori-key-add.sh`, which stores only its SHA-256 hash (hashed entries are recommended for production deployments; plain entries are accepted; the **first** entry stays plain — it is the deploy check's identity). Full details: [docs/reference/configuration.md → Authentication](docs/reference/configuration.md#authentication).
+**Authentication:** Set `MORI_API_KEYS` to give each client a named key. Without it the server starts in open mode, which is for one user on one machine: it listens on loopback only and refuses cross-site requests. To reach mori from any other device, Tailscale included, set keys. Generate a secret with `python3 -c "import secrets; print(secrets.token_hex(32))"`, or add a key with `scripts/mori-key-add.sh`, which stores only its SHA-256 hash (hashed entries are recommended for production deployments; plain entries are accepted; the **first** entry stays plain — it is the deploy check's identity). Full details: [docs/reference/configuration.md → Authentication](docs/reference/configuration.md#authentication).
 
 ---
 
