@@ -1,5 +1,50 @@
 # Changelog
 
+## v2.3.21 — Path ingestion is confined to a dedicated folder, and off without one
+
+**Environment and threat model.** The `mori_ingest` and `mori_ingest_preview` tools, which read files on the
+server's own filesystem. The threat: a caller with a `write` key, which every agent has, naming server paths. It must
+not be able to make the server read, preview or send to the extraction model any file the operator hasn't put in an
+ingestion folder. Upload ingestion (`POST /api/ingest/upload`) takes file bytes, not paths, and is unchanged.
+
+**What changes.**
+- **Path ingestion is off unless `MORI_INGEST_ROOT` names a dedicated folder.** Every local file the two tools read
+  now goes through one check:
+  - the path is resolved, so `..` and every symlink are settled, and must stay inside the folder;
+  - relative paths are taken from the folder, and `~` isn't expanded;
+  - any part starting with `.` below the folder, and any name on the sensitive-path denylist (the one consult
+    already uses: `.env*`, key and certificate suffixes, names containing `secret` or `credential`, and so on), is
+    refused **whatever `type` is given**;
+  - only regular files are read, so FIFOs and devices are refused, not opened;
+  - a folder is walked entry by entry, and each entry is checked again. A symlink that leaves the folder is refused
+    where it's found, a symlink that stays inside is followed once, and loops end.
+- **The folder itself is refused**, which leaves path ingestion off and logs an error, when it's:
+  - `/`, `/proc`, `/sys`, `/dev`, `/etc`, `/run` or anything inside them;
+  - the process home directory;
+  - the data directory (`MORI_ADVISOR_DATA`), an ancestor of it, or anything inside it.
+- **Refusals read the same.** A missing file, a file outside the folder and a refused name all give
+  `refused or not found: <source>`. The reason goes to the server log only. `mori_ingest` reports a `Refused:` count
+  and one line per refusal.
+- **`mori_ingest_preview` needs the `write` role,** like `mori_ingest`. It now lists a folder file by file, as
+  ingestion reads it, and its error lines name the file relative to the folder and carry no file content.
+- **`type=git` on a local path is refused.** It never worked through `mori_ingest`: the folder was split into files
+  first. Git history still arrives through the GitHub webhook, which is unchanged.
+- The header that names each source to the extraction model is relative to the folder.
+- The sensitive-path denylist moves to `mori_advisor/sensitive_paths.py`, shared by consult, standards and ingestion.
+  Consult's behaviour is unchanged.
+
+**What this does not claim.**
+- The folder must be owned by the service user and not writable by anyone else. Checking a path and then opening it
+  is not atomic, and hard links aren't symlinks. Both need local write access to the folder, which a remote caller
+  doesn't have, so they're stated as a precondition, not handled in code.
+- Walking a large folder still runs on the server's event loop, as parsing already did.
+
+> **Before upgrading:** if you use `mori_ingest` or `mori_ingest_preview` with server paths, set `MORI_INGEST_ROOT`
+> to a dedicated folder and move the files you ingest into it. Without it, both tools refuse every path. Uploads need
+> nothing. Files whose names contain `secret` or `credential` are refused even inside the folder: rename them there.
+> `~` is no longer expanded: if you ingested transcripts with a `~` path such as `~/.claude/projects`, set
+> `MORI_INGEST_ROOT` to that folder by its absolute path.
+
 ## v2.3.20 — The ingestion upload API works, and writes where mori reads
 
 **Environment and threat model.** The ingestion server (`python -m mori_advisor.ingestion_server`) runs beside

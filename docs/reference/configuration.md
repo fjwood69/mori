@@ -15,6 +15,7 @@
 | `MORI_BIFROST_FAST_VK` | `mori-fast-local` | Bifrost virtual key name for fast calls |
 | `MORI_MCP_SERVER_NAME` | `mori` | MCP tool prefix |
 | `MORI_ADVISOR_DATA` | `/data/mori-advisor` | Data directory (memories.db, msg.db, etc.) |
+| `MORI_INGEST_ROOT` | — (off) | The one folder `mori_ingest` and `mori_ingest_preview` may read server files from. Unset: path ingestion is off (uploads still work). See [Path ingestion](#path-ingestion). |
 | `MORI_DATABASE_URL` | — | PostgreSQL connection URL (`postgresql://user:pass@host/db`). If unset, SQLite is used. |
 | `MORI_REQUIRE_POSTGRES` | — | If `true`, abort on startup when Postgres is unreachable. Prevents silent SQLite fallback in team/GCP deployments. |
 | `APP_PORT` | `8968` | Override the server listen port. Useful for side-by-side UAT instances. |
@@ -415,6 +416,31 @@ Prompts are resolved **once at startup**, so changes take effect on the next res
 put the output-format instruction ("raw JSON only…") in the file — the pipeline appends that
 contract last, after the dynamic focus/tier/tags lines, so it always sits in the model's
 recency-most position.
+
+## Path ingestion
+
+`mori_ingest` and `mori_ingest_preview` read files from the server's own filesystem, so they're confined to one
+folder, `MORI_INGEST_ROOT` (v2.3.21). Without it, both tools refuse every path. Upload ingestion
+(`POST /api/ingest/upload` on the ingestion server) takes file bytes and doesn't need it.
+
+- **Use a dedicated folder** holding only what you mean to ingest, for example `/srv/mori-ingest`.
+- **Refused as the folder**, which leaves path ingestion off with an error in the log: `/`; `/proc`, `/sys`, `/dev`,
+  `/etc`, `/run` and anything inside them; the process home directory; the data directory (`MORI_ADVISOR_DATA`), an ancestor of it,
+  or anything inside it.
+- **Inside the folder:**
+  - sources are resolved, so `..` and symlinks are settled, and must stay inside;
+  - relative sources are taken from the folder;
+  - dot-files, dot-folders, and names on the sensitive-path denylist (`.env*`, key and certificate files, names
+    containing `secret` or `credential`, `.git`/`.ssh`/`.gnupg` folders) are refused **whatever `type` is given**.
+    Rename a file inside the folder if its name is refused;
+  - only regular files are read;
+  - a symlink that leaves the folder is refused where it's found.
+- **Every refusal reads the same,** `refused or not found: <source>`, so the tools can't be used to probe the server's
+  filesystem. The reason is in the server log.
+- **`type=git` isn't accepted for local paths.** Git history arrives through the GitHub webhook.
+- **Precondition:** the folder must be owned by the service user and not writable by its group, by others, or by
+  other containers or processes. Checking a path and then opening it isn't atomic, and hard links aren't symlinks.
+  Both need local write access to the folder.
 
 ## Ports
 

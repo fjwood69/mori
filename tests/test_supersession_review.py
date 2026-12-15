@@ -453,6 +453,7 @@ def test_ingestion_scans_only_accepted_writes(backend, tmp_path, monkeypatch):
 
     monkeypatch.delenv(ut.SUPERSESSION_MODE_ENV, raising=False)
     monkeypatch.delenv("MORI_CURATE", raising=False)
+    monkeypatch.setenv("MORI_INGEST_ROOT", str(tmp_path))  # v2.3.21: path ingestion needs a root
 
     async def t(h):
         await _canon(h, "mori-canon")

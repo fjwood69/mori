@@ -28,6 +28,7 @@ from typing import Any
 
 from mori_advisor.bifrost_client import BifrostClient
 from mori_advisor.clustering import cluster_keys
+from mori_advisor.ingest_paths import GIT_MSG, display, expand, ingest_root
 from mori_advisor.memory_store import MemoryStore
 from mori_advisor.names import normalise_name
 from mori_advisor.parsers import (
@@ -38,8 +39,8 @@ from mori_advisor.parsers import (
 )
 from mori_advisor.parsers.exceptions import (
     ParserDependencyError,
+    ParserNotFoundError,
 )
-from mori_advisor.parsers.text_parser import parse_directory as parse_text_directory
 from mori_advisor.prompt_loader import OUTPUT_REMINDER, load_prompt
 from mori_advisor.provenance import Provenance
 from mori_advisor.utils import ScanOutcome, parse_model_json_response, run_contradiction_scan
@@ -253,7 +254,17 @@ class IngestionPipeline:
         total_cost = 0.0
         all_memories: list[dict] = []
 
-        source_paths = self._expand_sources(sources)
+        # v2.3.21: every local read goes through ingest_paths.expand — contained to MORI_INGEST_ROOT, off without it.
+        if source_type == "git":
+            refused, refused_count, source_paths = [GIT_MSG], len(sources), []
+        else:
+            expansion = expand(sources)
+            refused, refused_count, source_paths = (
+                expansion.refused,
+                expansion.refused_count,
+                expansion.files,
+            )
+        total_errors += refused_count
 
         for path in source_paths:
             try:
@@ -270,14 +281,10 @@ class IngestionPipeline:
                     path, explicit_type=source_type if source_type != "auto" else None
                 )
                 if parser is None:
-                    if path.is_dir():
-                        chunks = parse_text_directory(path)
-                    else:
-                        logger.warning("No parser for: %s", path)
-                        total_errors += 1
-                        continue
-                else:
-                    chunks = parser.parse(path, since=since)
+                    logger.warning("No parser for: %s", path)
+                    total_errors += 1
+                    continue
+                chunks = parser.parse(path, since=since)
 
                 if not chunks:
                     logger.info("No content extracted from: %s", path)
@@ -352,6 +359,7 @@ class IngestionPipeline:
             "memories_candidates": len(all_memories) if dry_run else 0,
             "skipped": total_skipped,
             "errors": total_errors,
+            "refused": refused,
             "cost_estimate": round(total_cost, 4),
             "dry_run": dry_run,
             "preview": preview,
@@ -663,26 +671,6 @@ class IngestionPipeline:
         logger.warning("No MIME hint and binary content detected — skipping")
         return None
 
-    # ── Expand sources ──────────────────────────────────────────────────────
-
-    def _expand_sources(self, sources: list[str]) -> list[Path]:
-        """Expand source strings into Paths, expanding directories into files."""
-        paths: list[Path] = []
-        for s in sources:
-            p = Path(s).expanduser().resolve()
-            if not p.exists():
-                logger.warning("Source not found: %s", p)
-                continue
-            if p.is_dir():
-                for file_path in sorted(p.rglob("*")):
-                    if file_path.is_file() and not any(
-                        part.startswith(".") for part in file_path.parts if part != "."
-                    ):
-                        paths.append(file_path)
-            else:
-                paths.append(p)
-        return paths
-
     # ── Cost estimation ────────────────────────────────────────────────────
 
     def _estimate_cost(self, chunks: list[Chunk]) -> float:
@@ -815,7 +803,9 @@ class IngestionPipeline:
     def _chunk_header(self, chunk: Chunk, idx: int, total: int) -> str:
         """Build a context header for a chunk in the user prompt."""
         meta = chunk.metadata
-        source = meta.get("source_path", "?")
+        # v2.3.21 (Q7): a local file is named relative to MORI_INGEST_ROOT, so the server's folder layout isn't sent
+        # to the model. source_uri, the ingestion log and memory metadata keep the full path.
+        source = display(meta.get("source_path", "?"), ingest_root())
         parts = [f"## Source {idx}/{total}: {source}"]
 
         if meta.get("type") == "pdf" and meta.get("pages"):
@@ -1082,41 +1072,51 @@ class IngestionPipeline:
 
         Returns a human-readable preview: source breakdown, chunk counts,
         token estimates, expected memory ranges.
-        """
-        from mori_advisor.parsers.text_parser import parse_directory as _parse_dir
 
+        v2.3.21: the same containment as ``ingest`` (``ingest_paths.expand``): a directory is listed file by file, as
+        ``ingest`` reads it, and nothing outside MORI_INGEST_ROOT is touched. Errors name the file relative to the
+        root and never carry file bytes.
+        """
         parts = ["## Ingestion Preview\n"]
         total_chunks = 0
         total_tokens = 0
         total_cost = 0.0
 
-        for s in sources:
-            path = Path(s).expanduser().resolve()
-            if not path.exists():
-                parts.append(f"- **{s}**: not found")
-                continue
+        if source_type == "git":
+            expansion_files: list[Path] = []
+            parts.append(f"- {GIT_MSG}")
+            root = None
+        else:
+            expansion = expand(sources)
+            expansion_files, root = expansion.files, expansion.root
+            parts.extend(f"- {line}" for line in expansion.refused)
 
+        for path in expansion_files:
+            shown = display(path, root)
             try:
                 parser = get_parser(
                     path, explicit_type=source_type if source_type != "auto" else None
                 )
                 if parser is None:
-                    if path.is_dir():
-                        chunks = _parse_dir(path)
-                    else:
-                        parts.append(f"- **{s}**: no parser available")
-                        continue
-                else:
-                    chunks = parser.parse(path, since=since)
+                    parts.append(f"- **{shown}**: no parser available")
+                    continue
+                chunks = parser.parse(path, since=since)
+            except ParserNotFoundError as e:
+                parts.append(
+                    f"- **{shown}**: {e}"
+                )  # names the registered types; no path, no content
+                continue
             except ParserDependencyError as e:
-                parts.append(f"- **{s}**: dependency missing — {e}")
+                logger.warning("preview: dependency missing for %s: %s", path, e)
+                parts.append(f"- **{shown}**: dependency missing ({type(e).__name__})")
                 continue
             except Exception as e:
-                parts.append(f"- **{s}**: error — {e}")
+                logger.warning("preview: failed to parse %s: %s", path, e)
+                parts.append(f"- **{shown}**: error ({type(e).__name__})")
                 continue
 
             if not chunks:
-                parts.append(f"- **{s}**: no extractable content")
+                parts.append(f"- **{shown}**: no extractable content")
                 continue
 
             tokens = sum(255 if c.is_image else len(c.content) // CHARS_PER_TOKEN for c in chunks)
@@ -1130,7 +1130,7 @@ class IngestionPipeline:
             total_cost += cost
 
             parts.append(
-                f"- **{path.name}**: ~{tokens:,} tokens, {len(chunks)} chunks — est. ${cost:.4f}"
+                f"- **{shown}**: ~{tokens:,} tokens, {len(chunks)} chunks — est. ${cost:.4f}"
             )
 
         parts.append(

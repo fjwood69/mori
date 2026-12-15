@@ -340,88 +340,8 @@ def _is_within_standards_roots(resolved: Path) -> bool:
     return False
 
 
-# Basenames (lowercased, exact match) that are always rejected regardless of
-# location.  Lower-cased so the check is case-insensitive.
-SENSITIVE_BASENAMES: frozenset[str] = frozenset(
-    {
-        ".env",
-        ".secrets",
-        ".credentials",
-        ".netrc",
-        ".htpasswd",
-        "passwd",
-        "shadow",
-        "sudoers",
-        "id_rsa",
-        "id_ecdsa",
-        "id_ed25519",
-        "id_dsa",
-    }
-)
-
-# Prefixes (lowercased) of basenames that are always rejected.
-# Covers .env, .env.local, .env.production, etc.
-SENSITIVE_BASENAME_PREFIXES: tuple[str, ...] = (".env",)
-
-# Substrings (lowercased) that, when present in the lowercased basename, mark
-# the file as sensitive.
-SENSITIVE_BASENAME_SUBSTRINGS: tuple[str, ...] = ("secret", "credential")
-
-# Suffixes (lowercased) that are always rejected.
-SENSITIVE_SUFFIXES: frozenset[str] = frozenset(
-    {
-        ".key",
-        ".pem",
-        ".p12",
-        ".pfx",
-        ".crt",
-        ".cer",
-        ".der",
-        ".sqlite",
-        ".db",
-        ".credentials",
-    }
-)
-
-# Path segment (directory name) — reject any file whose resolved path passes
-# through a directory with this name.
-SENSITIVE_SEGMENTS: frozenset[str] = frozenset({".git", ".ssh", ".gnupg"})
-
-
-def _is_sensitive_path(resolved: Path) -> bool:
-    """Return True if the resolved path matches any sensitive pattern.
-
-    All checks are case-insensitive on the basename so that ``PASSWD``,
-    ``Secrets.txt``, ``.Env.local``, etc. are caught alongside their
-    lower-case siblings.
-    """
-    name_lower = resolved.name.lower()
-
-    # Exact basename match (case-insensitive).
-    if name_lower in SENSITIVE_BASENAMES:
-        return True
-
-    # Prefix match — catches .env, .env.local, .env.production, etc.
-    for prefix in SENSITIVE_BASENAME_PREFIXES:
-        if name_lower.startswith(prefix):
-            return True
-
-    # Substring match — catches Secrets.txt, my-credentials.json, etc.
-    for substr in SENSITIVE_BASENAME_SUBSTRINGS:
-        if substr in name_lower:
-            return True
-
-    # Suffix match (already lowercased).
-    suffix = resolved.suffix.lower()
-    if suffix in SENSITIVE_SUFFIXES:
-        return True
-
-    # Directory segment match (e.g. .git/config, .ssh/id_rsa).
-    for part in resolved.parts:
-        if part.lower() in SENSITIVE_SEGMENTS:
-            return True
-
-    return False
+# The sensitive-path denylist lives in mori_advisor/sensitive_paths.py (v2.3.21: shared with ingestion).
+from mori_advisor.sensitive_paths import is_sensitive_path as _is_sensitive_path  # noqa: E402
 
 
 def _is_within_allowed_roots(resolved: Path) -> bool:
@@ -2369,8 +2289,11 @@ async def mori_ingest(
     Use mori-ingest_status to see past ingestion runs.
 
     Args:
-        source: File or directory paths to ingest (repeatable).
-        type: Source type — auto (default), transcripts, git, docs, image.
+        source: File or directory paths to ingest (repeatable), inside MORI_INGEST_ROOT. Path ingestion is off
+                unless MORI_INGEST_ROOT names a dedicated folder; dot-files and sensitive names are always refused
+                (v2.3.21). Relative paths are taken from the root.
+        type: Source type — auto (default), text, code, pdf, image, transcripts. A local git source is refused;
+              git history arrives through the webhook.
         focus: What to extract — all, decisions, architecture, conventions, gotchas.
         tier: Memory tier — working, canonical or ephemeral. Omit (or "") to let the model propose a tier per
               memory, with canonical candidates going to review; given, it is honoured — working and ephemeral are
@@ -2413,6 +2336,10 @@ async def mori_ingest(
             f"  Errors:            {result['errors']}",
             f"  Est. cost:         ${result['cost_estimate']:.4f}",
         ]
+        refused = result.get("refused") or []
+        if refused:  # v2.3.21: containment refusals, one caller-facing line each (the reason is in the server log)
+            parts.append(f"  Refused:           {len(refused)}")
+            parts.extend(f"    - {line}" for line in refused)
 
         if dry_run:
             if result.get("memories_candidates", 0) > 0:
@@ -2455,11 +2382,17 @@ async def mori_ingest_preview(
     expected memory counts. Use this before running mori-ingest to
     understand what you'll get and how much it will cost.
 
+    Needs the ``write`` role (v2.3.21): previewing reads server files, as ingesting does.
+
     Args:
-        source: File or directory paths to preview (repeatable).
-        type: Source type — auto (default), transcripts, git, docs, image.
-        since: Time filter for transcripts/git (e.g. "30d").
+        source: File or directory paths to preview (repeatable), inside MORI_INGEST_ROOT (see mori-ingest).
+        type: Source type — auto (default), text, code, pdf, image, transcripts.
+        since: Time filter for transcripts (e.g. "30d").
     """
+    try:
+        require_role("write")  # v2.3.21: preview reads server files too
+    except PermissionDenied as exc:
+        return str(exc)
     return IngestionPipeline.preview(
         sources=source,
         source_type=type,
