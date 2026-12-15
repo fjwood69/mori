@@ -235,7 +235,10 @@ def test_intake_and_ingestion_send_no_acao(open_mode):
 # ── Host (open mode) ─────────────────────────────────────────────────────────
 
 
-@pytest.mark.parametrize("host", ["localhost:8968", "127.0.0.1:8968", "[::1]:8968", "localhost"])
+@pytest.mark.parametrize(
+    "host",
+    ["localhost:8968", "127.0.0.1:8968", "[::1]:8968", "localhost", "LOCALHOST:8968", "LocalHost"],
+)
 def test_loopback_hosts_pass(open_mode, advisor, host):
     make, _ = advisor
     assert make().get("/health", headers={"Host": host}).status_code == 200
@@ -249,7 +252,6 @@ def test_loopback_hosts_pass(open_mode, advisor, host):
         "0.0.0.0:8968",
         "localhost.:8968",
         "127.0.0.1.evil.example",
-        "LOCALHOST:8968",
         "192.0.2.10:8968",
     ],
 )
@@ -573,3 +575,32 @@ def test_open_mode_logs_one_accurate_warning(open_mode, monkeypatch, caplog):
         and "Host and Origin checks" in warnings[0]
         and "MORI_CORS_ORIGINS" in warnings[0]
     )
+
+
+def test_host_case_is_normalised_by_the_guard(open_mode):
+    """Host names are case-insensitive: the guard lower-cases Host itself, so the result doesn't depend on the
+    installed Starlette (1.10 lower-cases, 1.7 doesn't). An upper-case FOREIGN host is still refused."""
+    from mori_advisor.exposure import OpenModeGuard
+
+    def call(host):
+        reached, sent = [], []
+
+        async def inner(scope, receive, send):
+            reached.append(dict(scope["headers"]).get(b"host"))
+
+        async def send(msg):
+            sent.append(msg)
+
+        scope = {
+            "type": "http",
+            "method": "GET",
+            "path": "/health",
+            "headers": [(b"host", host.encode())],
+        }
+        asyncio.run(OpenModeGuard(inner, service="advisor")(scope, None, send))
+        return reached, sent
+
+    reached, _ = call("LOCALHOST:8968")
+    assert reached == [b"localhost:8968"]
+    reached, sent = call("EVIL.EXAMPLE")
+    assert reached == [] and sent[0]["status"] == 400
