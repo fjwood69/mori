@@ -205,6 +205,15 @@ class OpenModeGuard:
         if scope["type"] not in ("http", "websocket") or not open_mode():
             await self.app(scope, receive, send)
             return
+        # Host names are case-insensitive. Starlette 1.10 lower-cases before matching, 1.7 doesn't: normalise here so
+        # the allowlist behaves the same on every version (CI on af07e33 ran 1.10; the test venv had 1.7).
+        scope = {
+            **scope,
+            "headers": [
+                (k, v.lower()) if k.lower() == b"host" else (k, v)
+                for k, v in scope.get("headers", [])
+            ],
+        }
         trusted = TrustedHostMiddleware(
             self._checked, allowed_hosts=allowed_hosts(), www_redirect=False
         )
